@@ -4,6 +4,7 @@ from sentry.issues.action_log.types import (
     AutofixCodingCompleteAction,
     PullRequestClosedAction,
     PullRequestMergedAction,
+    PullRequestOrigin,
     PullRequestReopenedAction,
     PullRequestUnlinkedAction,
     ReconcileStatusAction,
@@ -30,7 +31,7 @@ from sentry.issues.action_log.types import (
 )
 from sentry.issues.derived.features import (
     BLOCKER,
-    HAS_OPEN_FIX_PR,
+    FIX_ATTEMPT_SIGNALS,
     HAS_ROOT_CAUSE,
     IS_ASSIGNED,
     LAST_COMPLETED_AUTOFIX_STEP,
@@ -38,6 +39,7 @@ from sentry.issues.derived.features import (
     PROGRESS,
     STATUS,
     VIEW_COUNT,
+    FixAttemptSignal,
     IssueStatus,
 )
 from sentry.issues.derived.framework import (
@@ -97,26 +99,16 @@ def track_status(state: StateView, entry: GroupActionLogEntry) -> AggregatorResu
 
 # Progress for open issues (None when closed).
 #
-# Progress is derived from a few features, which are tracked independently:
+# For open issues, the first matching rule wins:
 #
-#   * IS_ASSIGNED     — issue has an assignee. Survives close/reopen.
-#   * HAS_ROOT_CAUSE  — a root cause has been identified (diagnosed). Cleared on
-#     regression (SET_REGRESSED), but preserved when manually reopened (UNRESOLVE).
-#   * HAS_OPEN_FIX_PR — at least one PR which resolves the issue is still open.
-#     Cleared when the last linked PR closes without being merged.
+#   HAS_OPEN_PR              → FIX_PROPOSED
+#   HAS_FAILED_AUTOMATED_FIX → ASSIGNED (overrides a stale diagnosis)
+#   HAS_ROOT_CAUSE           → DIAGNOSED
+#   IS_ASSIGNED              → ASSIGNED
 #
-# Highest applicable stage wins:
-#   HAS_OPEN_FIX_PR → FIX_PROPOSED
-#   HAS_ROOT_CAUSE  → DIAGNOSED
-#   IS_ASSIGNED     → ASSIGNED
-#   (none)          → IDENTIFIED
-#
-# A merged fix PR advances progress to FIX_APPLIED, which remains sticky until
-# the issue closes.
-#
-#   IDENTIFIED → ASSIGNED → DIAGNOSED → FIX_PROPOSED → FIX_APPLIED
-#   (RESOLVE / ARCHIVE) → None (closed)
-#   (UNRESOLVE / SET_REGRESSED) → Reopen
+# Fix-attempt state is stored as a bounded bitmask; exact PR history remains in
+# PullRequest and GroupActionLogEntry.
+# Closed issues have no internal progress value.
 
 
 @aggregator(
@@ -155,45 +147,61 @@ def track_root_cause(state: StateView, entry: GroupActionLogEntry) -> Aggregator
     return None
 
 
+def _set_open_pr_signal(signals: FixAttemptSignal, *, has_open_pr: bool) -> FixAttemptSignal:
+    if has_open_pr:
+        return signals | FixAttemptSignal.HAS_OPEN_PR
+    return signals & ~FixAttemptSignal.HAS_OPEN_PR
+
+
 @aggregator(
-    (HAS_OPEN_FIX_PR,),
-    deps=(STATUS,),
+    (FIX_ATTEMPT_SIGNALS,),
     scope=(
         ResolvedInPullRequestAction,
         PullRequestClosedAction,
         PullRequestReopenedAction,
         PullRequestMergedAction,
         PullRequestUnlinkedAction,
+        RootCauseIdentifiedAction,
+        SeerRCACompletedAction,
+        SetRegressedAction,
     ),
 )
-def track_open_fix_prs(state: StateView, entry: GroupActionLogEntry) -> AggregatorResult:
-    """Track whether an issue has an open fix PR.
-    When an issue has a fix PR created or reopened, the flag should be True.
-    When the last open PR closes, merges, or is unlinked, the flag should be False.
-    """
-    current_has_open_fix_pr = state[HAS_OPEN_FIX_PR]
+def track_fix_attempt_signals(state: StateView, entry: GroupActionLogEntry) -> AggregatorResult:
+    current_signals = FixAttemptSignal(state[FIX_ATTEMPT_SIGNALS])
+    signals = current_signals
 
     match entry.action:
-        case ResolvedInPullRequestAction() | PullRequestReopenedAction() if (
-            not current_has_open_fix_pr
+        case ResolvedInPullRequestAction() | PullRequestReopenedAction():
+            signals |= FixAttemptSignal.HAS_OPEN_PR
+        case PullRequestClosedAction(
+            has_other_open_prs=has_other_open_prs,
+            pull_request_origin=pull_request_origin,
         ):
-            return emit(HAS_OPEN_FIX_PR.value(True))
+            if has_other_open_prs is not None:
+                signals = _set_open_pr_signal(signals, has_open_pr=has_other_open_prs)
+            if pull_request_origin == PullRequestOrigin.AUTOMATED_FIX:
+                signals |= FixAttemptSignal.HAS_FAILED_AUTOMATED_FIX
         case (
-            PullRequestClosedAction(has_other_open_prs=False)
-            | PullRequestMergedAction(has_other_open_prs=False)
-            | PullRequestUnlinkedAction(has_other_open_prs=False)
-        ) if current_has_open_fix_pr:
-            return emit(HAS_OPEN_FIX_PR.value(False))
+            PullRequestMergedAction(has_other_open_prs=has_other_open_prs)
+            | PullRequestUnlinkedAction(has_other_open_prs=has_other_open_prs)
+        ):
+            if has_other_open_prs is not None:
+                signals = _set_open_pr_signal(signals, has_open_pr=has_other_open_prs)
+        case RootCauseIdentifiedAction() | SeerRCACompletedAction() | SetRegressedAction():
+            signals &= ~FixAttemptSignal.HAS_FAILED_AUTOMATED_FIX
 
+    if signals != current_signals:
+        return emit(FIX_ATTEMPT_SIGNALS.value(int(signals)))
     return None
 
 
 @aggregator(
     (PROGRESS, LAST_PROGRESSED_AT),
-    deps=(STATUS, IS_ASSIGNED, HAS_ROOT_CAUSE, HAS_OPEN_FIX_PR),
+    deps=(STATUS, IS_ASSIGNED, HAS_ROOT_CAUSE, FIX_ATTEMPT_SIGNALS),
 )
 def track_progress(state: StateView, entry: GroupActionLogEntry) -> AggregatorResult:
     current_progress = state[PROGRESS]
+    fix_attempt_signals = FixAttemptSignal(state[FIX_ATTEMPT_SIGNALS])
 
     if state[STATUS] != IssueStatus.OPEN:
         new_progress = None
@@ -202,8 +210,10 @@ def track_progress(state: StateView, entry: GroupActionLogEntry) -> AggregatorRe
         or entry.type == PullRequestMergedAction.get_type()
     ):
         new_progress = IssueProgressState.FIX_APPLIED
-    elif state[HAS_OPEN_FIX_PR]:
+    elif fix_attempt_signals & FixAttemptSignal.HAS_OPEN_PR:
         new_progress = IssueProgressState.FIX_PROPOSED
+    elif fix_attempt_signals & FixAttemptSignal.HAS_FAILED_AUTOMATED_FIX:
+        new_progress = IssueProgressState.ASSIGNED
     elif state[HAS_ROOT_CAUSE]:
         new_progress = IssueProgressState.DIAGNOSED
     elif state[IS_ASSIGNED]:
@@ -260,7 +270,7 @@ def track_last_completed_autofix_step(
 
 @aggregator(
     (BLOCKER,),
-    deps=(STATUS, HAS_OPEN_FIX_PR, LAST_COMPLETED_AUTOFIX_STEP),
+    deps=(STATUS, FIX_ATTEMPT_SIGNALS, LAST_COMPLETED_AUTOFIX_STEP),
 )
 def track_blocker(state: StateView, entry: GroupActionLogEntry) -> AggregatorResult:
     """Track the human action blocking the issue's progress toward resolution.
@@ -269,10 +279,11 @@ def track_blocker(state: StateView, entry: GroupActionLogEntry) -> AggregatorRes
     """
     current = state[BLOCKER]
     new_blocker = current
+    fix_attempt_signals = FixAttemptSignal(state[FIX_ATTEMPT_SIGNALS])
 
     if state[STATUS] != IssueStatus.OPEN:
         new_blocker = IssueBlocker.NONE
-    elif state[HAS_OPEN_FIX_PR]:
+    elif fix_attempt_signals & FixAttemptSignal.HAS_OPEN_PR:
         new_blocker = IssueBlocker.MERGE_PR
     else:
         match state[LAST_COMPLETED_AUTOFIX_STEP]:
@@ -297,7 +308,7 @@ AGGREGATORS: list[Aggregator[GroupActionLogEntry]] = [
     track_status,
     track_assignment,
     track_root_cause,
-    track_open_fix_prs,
+    track_fix_attempt_signals,
     track_progress,
     track_last_completed_autofix_step,
     track_blocker,

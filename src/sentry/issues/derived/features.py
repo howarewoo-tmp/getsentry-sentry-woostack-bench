@@ -1,5 +1,5 @@
 from datetime import datetime
-from enum import StrEnum
+from enum import IntFlag, StrEnum
 
 from sentry.issues.derived.framework import DateTimeCodec, EnumCodec, Feature, OptionalCodec
 from sentry.issues.progress_state import IssueProgressState
@@ -24,16 +24,26 @@ PROGRESS = Feature[IssueProgressState | None](
     "progress",
     default=IssueProgressState.IDENTIFIED,
     codec=OptionalCodec(EnumCodec(IssueProgressState)),
-    version=1,
+    version=2,
 )
 
-# The last time the progress was advanced.
+# The last time the progress state changed.
 LAST_PROGRESSED_AT = Feature[datetime | None](
-    "last_progressed_at", default=None, codec=OptionalCodec(DateTimeCodec())
+    "last_progressed_at", default=None, codec=OptionalCodec(DateTimeCodec()), version=1
 )
 
-# Whether the issue currently has an open PR linked to the issue.
-HAS_OPEN_FIX_PR = Feature[bool]("has_open_fix_pr", default=False)
+
+class FixAttemptSignal(IntFlag):
+    """Bounded facts about fix attempts that affect issue progress."""
+
+    NONE = 0
+    HAS_OPEN_PR = 1 << 0
+    HAS_FAILED_AUTOMATED_FIX = 1 << 1
+
+
+# Exact PR history remains in PullRequest and GroupActionLogEntry rather than
+# accumulating in this fixed-size bitmask.
+FIX_ATTEMPT_SIGNALS = Feature[int]("fix_attempt_signals", default=int(FixAttemptSignal.NONE))
 
 # Whether the issue currently has an assignee.
 IS_ASSIGNED = Feature[bool]("is_assigned", default=False)

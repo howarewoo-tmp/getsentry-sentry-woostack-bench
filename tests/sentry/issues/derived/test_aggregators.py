@@ -17,6 +17,7 @@ from sentry.issues.action_log.types import (
     GroupAction,
     GroupActionType,
     GroupActorType,
+    PullRequestOrigin,
     ReconcileStatusAction,
 )
 from sentry.issues.derived.aggregators import AGGREGATORS
@@ -92,11 +93,19 @@ def _reconcile_entry(status: IssueStatus) -> FakeEntry:
     )
 
 
-def _pr_closed(has_other: bool | None = None, *, pr_id: int = 101, hour: int = 0) -> FakeEntry:
-    """Build a PULL_REQUEST_CLOSED entry. ``has_other`` omitted -> no key."""
+def _pr_closed(
+    has_other: bool | None = None,
+    *,
+    pr_id: int = 101,
+    hour: int = 0,
+    origin: PullRequestOrigin | None = None,
+) -> FakeEntry:
+    """Build a PULL_REQUEST_CLOSED entry. None-valued fields are omitted."""
     data: dict[str, object] = {"pull_request": pr_id}
     if has_other is not None:
         data["has_other_open_prs"] = has_other
+    if origin is not None:
+        data["pull_request_origin"] = origin.value
     return FakeEntry(type=GroupActionType.PULL_REQUEST_CLOSED, date_added=_ts(hour=hour), data=data)
 
 
@@ -709,6 +718,92 @@ def test_pr_close_with_remaining_keeps_fix_proposed() -> None:
     )
 
 
+def test_closed_automated_fix_resets_diagnosed_issue_to_assigned() -> None:
+    assert (
+        _run_for_feature(
+            PROGRESS,
+            [
+                FakeEntry(type=GroupActionType.ROOT_CAUSE_IDENTIFIED),
+                FakeEntry(
+                    type=GroupActionType.RESOLVED_IN_PULL_REQUEST,
+                    data=_resolved_pr_data(101),
+                ),
+                _pr_closed(
+                    has_other=False,
+                    origin=PullRequestOrigin.AUTOMATED_FIX,
+                ),
+            ],
+        )
+        == IssueProgressState.ASSIGNED
+    )
+
+
+def test_failed_automated_fix_applies_after_last_other_pr_closes() -> None:
+    p = _pipeline(targets=(PROGRESS,))
+    state = p.run(
+        [
+            FakeEntry(
+                type=GroupActionType.RESOLVED_IN_PULL_REQUEST,
+                data=_resolved_pr_data(101),
+            ),
+            FakeEntry(
+                type=GroupActionType.RESOLVED_IN_PULL_REQUEST,
+                data=_resolved_pr_data(102),
+            ),
+            _pr_closed(
+                has_other=True,
+                origin=PullRequestOrigin.AUTOMATED_FIX,
+            ),
+        ]
+    )
+    assert state[PROGRESS] == IssueProgressState.FIX_PROPOSED
+
+    state = p.step(
+        state,
+        _pr_closed(
+            has_other=False,
+            pr_id=102,
+            origin=PullRequestOrigin.OTHER,
+        ),
+    )
+    assert state[PROGRESS] == IssueProgressState.ASSIGNED
+
+
+def test_new_root_cause_clears_failed_automated_fix() -> None:
+    p = _pipeline(targets=(PROGRESS,))
+    state = p.run(
+        [
+            FakeEntry(type=GroupActionType.ROOT_CAUSE_IDENTIFIED),
+            _pr_closed(
+                has_other=False,
+                origin=PullRequestOrigin.AUTOMATED_FIX,
+            ),
+        ]
+    )
+    assert state[PROGRESS] == IssueProgressState.ASSIGNED
+
+    state = p.step(state, FakeEntry(type=GroupActionType.SEER_RCA_COMPLETED))
+    assert state[PROGRESS] == IssueProgressState.DIAGNOSED
+
+
+def test_regression_clears_failed_automated_fix() -> None:
+    p = _pipeline(targets=(PROGRESS,))
+    state = p.run(
+        [
+            FakeEntry(type=GroupActionType.ROOT_CAUSE_IDENTIFIED),
+            _pr_closed(
+                has_other=False,
+                origin=PullRequestOrigin.AUTOMATED_FIX,
+            ),
+            FakeEntry(type=GroupActionType.RESOLVE),
+        ]
+    )
+    assert state[PROGRESS] is None
+
+    state = p.step(state, FakeEntry(type=GroupActionType.SET_REGRESSED))
+    assert state[PROGRESS] == IssueProgressState.IDENTIFIED
+
+
 def test_pr_merged_advances_to_fix_applied() -> None:
     assert (
         _run_for_feature(
@@ -951,6 +1046,30 @@ def test_unassign_during_open_pr_keeps_fix_proposed_but_lowers_floor() -> None:
     assert state[PROGRESS] == IssueProgressState.FIX_PROPOSED
     state = p.step(state, _pr_closed(has_other=False))
     assert state[PROGRESS] == IssueProgressState.IDENTIFIED
+
+
+def test_unassigned_issue_with_failed_automated_fix_returns_to_assigned() -> None:
+    p = _pipeline(targets=(PROGRESS,))
+    state = p.run(
+        [
+            FakeEntry(type=GroupActionType.ASSIGN),
+            FakeEntry(
+                type=GroupActionType.RESOLVED_IN_PULL_REQUEST,
+                data=_resolved_pr_data(101),
+            ),
+            FakeEntry(type=GroupActionType.UNASSIGN),
+        ]
+    )
+    assert state[PROGRESS] == IssueProgressState.FIX_PROPOSED
+
+    state = p.step(
+        state,
+        _pr_closed(
+            has_other=False,
+            origin=PullRequestOrigin.AUTOMATED_FIX,
+        ),
+    )
+    assert state[PROGRESS] == IssueProgressState.ASSIGNED
 
 
 def test_pr_close_when_closed_is_noop() -> None:

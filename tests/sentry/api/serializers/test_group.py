@@ -434,7 +434,7 @@ class GroupSerializerDerivedDataTest(TestCase):
                 "status": "open",
                 "is_assigned": True,
                 "has_root_cause": True,
-                "has_open_fix_pr": False,
+                "fix_attempt_signals": 0,
                 "blocker": IssueBlocker.APPROVE_PLAN.value,
                 "last_completed_autofix_step": IssueAutofixStep.SOLUTION.value,
             },

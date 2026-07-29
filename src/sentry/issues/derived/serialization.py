@@ -13,7 +13,7 @@ from typing import TypedDict
 
 from sentry.issues.derived.features import (
     BLOCKER,
-    HAS_OPEN_FIX_PR,
+    FIX_ATTEMPT_SIGNALS,
     HAS_ROOT_CAUSE,
     IS_ASSIGNED,
     LAST_COMPLETED_AUTOFIX_STEP,
@@ -21,6 +21,7 @@ from sentry.issues.derived.features import (
     PROGRESS,
     STATUS,
     VIEW_COUNT,
+    FixAttemptSignal,
 )
 from sentry.issues.derived.processing import PIPELINE
 from sentry.issues.derived.store import GroupDerivedDataStore
@@ -57,7 +58,7 @@ def get_bulk_group_derived_data(group_ids: set[int]) -> dict[int, GroupDerivedDa
                 progress=(progress or IssueProgressState.FIX_APPLIED).value,
                 status=state[STATUS].value,
                 viewCount=state[VIEW_COUNT],
-                hasOpenFixPr=state[HAS_OPEN_FIX_PR],
+                hasOpenFixPr=bool(state[FIX_ATTEMPT_SIGNALS] & FixAttemptSignal.HAS_OPEN_PR),
                 isAssigned=state[IS_ASSIGNED],
                 hasRootCause=state[HAS_ROOT_CAUSE],
                 lastCompletedAutofixStep=state[LAST_COMPLETED_AUTOFIX_STEP].value,
